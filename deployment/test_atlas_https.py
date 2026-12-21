@@ -102,7 +102,11 @@ class AtlasHttpsTests(unittest.TestCase):
         hosts, _ = atlas.vhost_inventory(self.http_dump)
         with self.assertRaisesRegex(atlas.DeploymentError, "disabled Atlas"):
             atlas.site_changes(hosts)
-        self.http.write_text(f"Include conf-enabled/anything.conf\n{self.http.read_text()}")
+        before = self.http.read_text()
+        self.http.write_text(before.replace("</VirtualHost>", "ServerAlias bioprozium.org\n</VirtualHost>"))
+        with self.assertRaisesRegex(atlas.DeploymentError, "ServerAlias"):
+            atlas.dedicated_site(self.http, hosts)
+        self.http.write_text(f"Include conf-enabled/anything.conf\n{before}")
         with self.assertRaisesRegex(atlas.DeploymentError, "expected only standalone"):
             atlas.dedicated_site(self.http, hosts)
 

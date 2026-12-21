@@ -123,6 +123,8 @@ def dedicated_site(source, vhosts):
         includes = re.findall(r"^Include\w*\s+.+$", block, re.IGNORECASE | re.MULTILINE)
         if includes and (port != "443" or includes != [CERTBOT_OPTIONS]):
             raise DeploymentError(f"Unsupported Apache Include in {source}: {includes[0]}")
+        if re.search(r"^(?:ServerAlias|Use)\s+", block, re.IGNORECASE | re.MULTILINE):
+            raise DeploymentError(f"Review {source}: found ServerAlias or an Apache macro in the Atlas vhost")
         names = re.findall(r"^ServerName\s+(.+)$", block, re.IGNORECASE | re.MULTILINE)
         if len(names) != 1 or names[0].strip('"').lower().rstrip(".") != DOMAIN:
             raise DeploymentError(f"Review {source}: vhost needs an explicit Atlas ServerName")
