@@ -23,29 +23,90 @@ The importer supports `import INPUT --metadata MANIFEST --delivery-group atlasde
 4. Configure the API service's `ATLAS_ASSET_STORAGE_ROOT` using the same absolute path and mount as the ingestion registry. An authorized database operator can run `SELECT storage_root FROM atlas.ingestion_storage WHERE singleton;` and compare it with the service configuration. Compare the actual filesystem mount and a verified digest object's device/inode or other mount identity as seen by both services. The database path alone cannot prove that differently sandboxed processes see the same bytes. Keep the canonical table and audit history private.
 5. In a controlled service check, confirm that the effective API identity can open a verified published object read-only, cannot write it or create or replace files in the content buckets, and cannot traverse quarantine. Confirm the deployment identity has no asset access. Verify a binary GET's length and digest and a subsequent conditional GET. Verify the API database role still lacks write permissions and cannot read `atlas.ingestion_storage` or `atlas.asset_ingestions`. Resume imports using the delivery group after verifying the transition. [Ingestion guide](../processing/README.md)
 
-## Apache reverse proxy example
+## Apache HTTPS integration
 
-Adapt this example to the existing TLS virtual host and certificates. Keep the GLB and manifest response bytes intact across the proxy so strong validators and declared byte lengths continue to identify the same representation. Skip proxy compression for these paths. Forward conditional headers through Apache to FastAPI, and keep proxy caching disabled for the API. The origin handles eligibility and 304 decisions.
+On the Atlas Ubuntu 24.04 server, the utility manages the dedicated Atlas HTTP
+and HTTPS VirtualHosts. It keeps `atlas-api` on `127.0.0.1:8100`, serves the
+frontend from `/var/www/atlas/dist`, and sends only the versioned API to FastAPI.
+Apache has no public mapping for `/srv/atlas/assets`. FastAPI controls
+publication, byte integrity and conditional responses. The proxy disables
+compression and Apache caching for the API without replacing its validators or
+cache headers. [Scene manifest and cache contract](../docs/SCENE-MANIFEST.md)
 
-```apacheconf
-<VirtualHost *:443>
-    ServerName atlas.example.invalid
-    SSLEngine On
-    SSLCertificateFile /path/to/fullchain.pem
-    SSLCertificateKeyFile /path/to/privkey.pem
+Run the following commands on the server with administrator authorization.
 
-    ProxyRequests Off
-    ProxyPreserveHost On
-    RequestHeader set X-Forwarded-Proto "https"
-
-    SetEnvIf Request_URI "^/api/v1/(assets/[^/]+/versions/[^/]+/file|scenes/[^/]+/versions/[^/]+/manifest)$" no-gzip=1 no-brotli=1
-    <IfModule mod_cache.c>
-        CacheDisable /api/v1/
-    </IfModule>
-
-    ProxyPass        "/api/v1/" "http://127.0.0.1:8100/api/v1/" connectiontimeout=5 timeout=120
-    ProxyPassReverse "/api/v1/" "http://127.0.0.1:8100/api/v1/"
-</VirtualHost>
+```sh
+cd /opt/atlas
+sudo python3 deployment/atlas-https.py diagnose
+sudo python3 deployment/atlas-https.py plan
+sudo python3 deployment/atlas-https.py apply --approve '<plan ID from the reviewed output>'
 ```
 
-Enable the applicable SSL, HTTP proxy, headers and environment modules for this example. Route application API paths through the proxy. Keep the asset tree outside Apache's document root and static mappings. [Scene manifest and cache contract](../docs/SCENE-MANIFEST.md)
+- `diagnose` reports Apache's active VirtualHost sources, enabled sites,
+  module status, backup-directory checks and certificate validation. It
+  reports errors independently where possible.
+- `plan` prints the current Atlas site diff and an approval ID. Review the
+  complete diff, including any local directives the generated site would
+  replace. Check inherited Apache configuration for additional rewrites,
+  filters, aliases or policy, and confirm that unrelated Apache edits are
+  complete before the deployment.
+- `apply` recomputes the plan under a lock and checks the approval ID. It backs up
+  the previous Atlas config, validates syntax and the Apache vhost map,
+  gracefully reloads, then checks Atlas TLS, health, redirects, ACME routing
+  and denied paths through loopback. If a step fails after installation, it
+  restores the old site files and reloads them if a reload was attempted.
+  A matching configuration runs the loopback checks without a second reload.
+
+The utility expects Apache's Ubuntu layout with a dedicated `*:80` Atlas
+vhost enabled by a symlink from `sites-enabled` to `sites-available`. An
+existing dedicated Atlas `*:443` site is inspected and reused in place.
+If Apache has no Atlas HTTPS vhost, the plan adds `zz-atlas-https.conf`.
+Multiple matching vhosts, shared files, aliases, disabled competing sites,
+and unexpected file layouts require administrator review before apply.
+Keep the BioProzium and GenomeSet configurations out of this change. Use
+`diagnose` to identify missing modules. Enable the required modules separately
+under change control and recheck all sites. The filesystem must already
+contain the frontend and the ACME challenge directory under
+`/var/lib/atlas-acme/.well-known/acme-challenge`.
+
+### Certificate and backups
+
+The utility validates the hostname, dates, trust chain and key pair. It
+uses the certificate paths in the enabled Atlas TLS site, or defaults to
+`/etc/letsencrypt/live/sci3datlas.bioprozium.org/{fullchain,privkey}.pem`.
+For a different valid lineage, supply the same explicit paths in all modes.
+
+```sh
+sudo python3 deployment/atlas-https.py plan \
+  --cert /path/to/fullchain.pem --key /path/to/privkey.pem
+sudo python3 deployment/atlas-https.py apply \
+  --cert /path/to/fullchain.pem --key /path/to/privkey.pem \
+  --approve '<plan ID from the reviewed output>'
+```
+
+For Certbot-managed certificates, check `sudo certbot certificates` for an
+existing lineage. If there is no valid certificate or renewal is necessary,
+confirm the existing HTTP challenge route first. With administrator
+authorization, use Certbot's webroot mode to provision the certificate
+separately and keep the existing lineage and renewal configuration where
+applicable.
+
+```sh
+sudo certbot certonly --webroot -w /var/lib/atlas-acme -d sci3datlas.bioprozium.org
+```
+
+Keep renewal on the same ACME webroot and use an administrator-managed
+deploy hook that runs `apache2ctl configtest` before reloading Apache.
+Review the existing renewal policy before running any renewal command.
+
+Each changed deployment creates a private directory under
+`/var/backups/atlas` with copies of the previous files and
+`manifest.json`. The manifest records files to restore and new file or link
+paths to remove if manual recovery is required. If the process was
+forcibly stopped, inspect the current files and manifest first. Restore
+prior file contents, ownership and permissions, remove only entries created
+by that transaction, run `sudo apache2ctl configtest`, then run
+`sudo systemctl reload apache2`. Inspect the Apache error log if rollback
+validation or reload fails.
+
+Record the external checks in the [P1.5 acceptance record](../docs/p1.5-https-acceptance.md).
